@@ -1,0 +1,139 @@
+export default {
+  async fetch(request, env) {
+    // Handle CORS preflight
+    if (request.method === "OPTIONS") {
+      return new Response(null, {
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Methods": "POST, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type, x-worker-key",
+        },
+      });
+    }
+
+    // Security check
+    const clientKey = request.headers.get("x-worker-key");
+    if (clientKey !== env.WORKER_SECRET) {
+      return new Response("Unauthorized", { status: 401 });
+    }
+
+    if (request.method !== "POST") {
+      return new Response("Method Not Allowed", { status: 405 });
+    }
+
+    try {
+      const payload = await request.json();
+      const { summary, description, projectKey = "DS2", issueType = "Task", epicName, frontmatter = {}, noteUrl } = payload;
+      const jiraBase = "https://wspdigital.atlassian.net";
+      const auth = btoa(`${env.JIRA_EMAIL}:${env.JIRA_API_TOKEN}`);
+
+      const jiraFetch = async (path, opts) => {
+        const res = await fetch(`${jiraBase}${path}`, {
+          ...opts,
+          headers: {
+            "Authorization": `Basic ${auth}`,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            ...(opts.headers || {}),
+          },
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(JSON.stringify(data));
+        return data;
+      };
+
+      // Convert description to ADF with link
+      const wrapDescriptionWithLink = (text, url) => ({
+        type: "doc",
+        version: 1,
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: text },
+              { type: "text", text: " " },
+              { type: "text", text: "Open note in Obsidian", marks: [{ type: "link", attrs: { href: url } }] }
+            ]
+          }
+        ]
+      });
+
+      // --- Epic handling: search or create ---
+      let epicKey = null;
+
+      if (epicName) {
+        try {
+          // Jira now requires POST to /rest/api/3/search/jql with { "jql": "..." }
+          const jqlSearch = {
+            jql: `project = "${projectKey}" AND summary ~ "${epicName}" AND issuetype = Epic`,
+            maxResults: 1
+          };
+
+          const searchRes = await jiraFetch("/rest/api/3/search/jql", {
+            method: "POST",
+            body: JSON.stringify(jqlSearch)
+          });
+
+          if (searchRes.issues && searchRes.issues.length > 0) {
+            epicKey = searchRes.issues[0].key;
+          } else {
+            // Epic doesn't exist, create it
+            const epicBody = {
+              fields: {
+                project: { key: projectKey },
+                summary: epicName,
+                issuetype: { name: "Epic" },
+              }
+            };
+            const epicRes = await jiraFetch("/rest/api/3/issue", {
+              method: "POST",
+              body: JSON.stringify(epicBody)
+            });
+            epicKey = epicRes.key;
+          }
+        } catch (err) {
+          console.error("Epic handling failed:", err);
+        }
+      }
+
+      // Map frontmatter to labels (if exist)
+      const labels = [];
+      ["projectcode","client","tags"].forEach(k => {
+        if (frontmatter[k]) {
+          if (Array.isArray(frontmatter[k])) labels.push(...frontmatter[k]);
+          else labels.push(frontmatter[k]);
+        }
+      });
+
+      // Create issue
+      const issueBody = {
+        fields: {
+          project: { key: projectKey },
+          summary,
+          description: wrapDescriptionWithLink(description, noteUrl),
+          issuetype: { name: issueType },
+          labels,
+        }
+      };
+
+      if (epicKey) issueBody.fields.parent = { key: epicKey };
+
+      const issue = await jiraFetch("/rest/api/3/issue", {
+        method: "POST",
+        body: JSON.stringify(issueBody)
+      });
+
+      return new Response(JSON.stringify({ key: issue.key, epicKey }), {
+        status: 200,
+        headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+      });
+
+    } catch (err) {
+      console.error(err);
+      return new Response(JSON.stringify({ error: err.message }), {
+        status: 500,
+        headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+      });
+    }
+  }
+};
