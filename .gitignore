@@ -1,2 +1,8 @@
-# Compiled class file
+# Ignore everything
 *
+
+# But keep these specific files
+!createjira_readme.md
+!createjira.js
+!backup/
+!backup/working worker 2
